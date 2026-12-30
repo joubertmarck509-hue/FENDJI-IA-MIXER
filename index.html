@@ -1,0 +1,172 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Fendji AI Mixer Studio Premium</title>
+<style>
+:root{color-scheme:dark}*{box-sizing:border-box}[hidden]{display:none!important}
+body{margin:0 auto;max-width:900px;padding:16px;background:#000;color:#eef0ff;font:15px/1.5 system-ui,sans-serif}
+h1{margin:8px 0;font-size:clamp(1.5rem,6vw,2.4rem)}h1 span{color:#2f7bff}h2{font-size:1rem;margin:0 0 10px}
+section{background:#0c0e16;border:1px solid #232840;border-radius:14px;padding:16px;margin:14px 0}
+label{display:block;margin:10px 0}input,select{width:100%;accent-color:#9b6bff;font:inherit}
+input[type=file]{border:2px dashed #3a4163;border-radius:10px;padding:18px}
+select{background:#000;color:#eef0ff;padding:8px;border-radius:8px}
+button,a.dl{display:inline-block;font:inherit;color:#fff;background:#171b2c;border:1px solid #3a4163;border-radius:8px;padding:10px 16px;margin:4px 4px 4px 0;text-decoration:none;cursor:pointer}
+button.main,button[aria-pressed=true]{background:#2f7bff;border-color:#2f7bff}button:disabled{opacity:.4}
+canvas{width:100%;height:100px;cursor:pointer}audio,progress{width:100%}progress{accent-color:#9b6bff}
+small{color:#99a0bd}#msg{overflow-wrap:anywhere}
+</style>
+</head>
+<body>
+<h1>FENDJI <span>AI MIXER</span></h1>
+<small>Studio Premium. Automatic rule-based mixing and mastering, no AI model yet.</small>
+
+<section>
+<h2>Your music</h2>
+<label>Upload type<select id="mode"><option value="split">Vocal and beat (best result)</option><option value="mix">One combined file (mastering only)</option></select></label>
+<div id="split">
+<label>Vocal<input type="file" id="vocal" accept=".wav,.mp3,.flac,.ogg"></label>
+<label>Instrumental beat<input type="file" id="beat" accept=".wav,.mp3,.flac,.ogg"></label>
+</div>
+<label id="combined" hidden>Combined recording<input type="file" id="mix" accept=".wav,.mp3,.flac,.ogg"></label>
+<small>WAV, MP3, FLAC or OGG. Up to 6 minutes each.</small>
+</section>
+
+<section>
+<h2>Mixing settings</h2>
+<div id="vset">
+<label>Vocal level against beat (dB)<input type="range" id="vocal_db" min="-6" max="8" step="0.5" value="1"></label>
+<label>Reverb<input type="range" id="reverb" min="0" max="1" step="0.05" value="0.25"></label>
+<label>Delay<input type="range" id="delay" min="0" max="1" step="0.05" value="0.1"></label>
+<label>Noise reduction<input type="range" id="noise" min="0" max="1" step="0.05" value="0.5"></label>
+</div>
+<label>Loudness<select id="target"><option value="-16">Soft</option><option value="-14" selected>Balanced</option><option value="-11">Loud</option></select></label>
+<button class="main" id="go">Mix my song</button>
+<progress id="bar" max="100" value="0" hidden></progress>
+<div id="msg" role="status"></div>
+</section>
+
+<section id="out" hidden>
+<h2>Before and after</h2>
+<button id="bBefore">Before</button><button id="bAfter">After</button>
+<canvas id="wave" aria-label="Waveform, tap to seek"></canvas>
+<audio id="player" controls></audio>
+<h2>Timing and structure</h2><p id="bpm"></p><div id="parts"></div><p id="notes"></p>
+<label><input type="checkbox" id="match" checked style="width:auto"> Match volume for a fair comparison</label>
+<a class="dl" id="wav" download="fendji-master.wav">Download WAV</a>
+<a class="dl" id="mp3" download="fendji-master.mp3">Download MP3</a>
+<p><small id="report"></small></p>
+</section>
+
+<script>
+const $ = id => document.getElementById(id);
+const player = $('player'), canvas = $('wave');
+let job, rms = {}, peaks = {}, current = 'after';
+
+$('mode').onchange = () => {
+  const split = $('mode').value === 'split';
+  $('split').hidden = $('vset').hidden = !split;
+  $('combined').hidden = split;
+};
+const say = t => $('msg').textContent = t;
+function fail(t) { say(t); $('go').disabled = false; $('bar').hidden = true; }
+
+$('go').onclick = () => {
+  const names = $('mode').value === 'split' ? ['vocal', 'beat'] : ['mix'];
+  if (!names.every(n => $(n).files[0])) return say('Choose your audio first.');
+  const form = new FormData();
+  names.forEach(n => form.append(n, $(n).files[0]));
+  ['vocal_db', 'reverb', 'delay', 'noise', 'target'].forEach(n => form.append(n, $(n).value));
+  $('go').disabled = true; $('out').hidden = true; player.pause();
+  $('bar').hidden = false; $('bar').value = 0;
+  const x = new XMLHttpRequest();
+  x.open('POST', '/api/jobs'); x.setRequestHeader('X-Fendji', '1');
+  x.upload.onprogress = e => { if (e.lengthComputable) { $('bar').value = e.loaded / e.total * 100; say('Uploading'); } };
+  x.onerror = () => fail('Cannot reach the server. Is server.py running?');
+  x.onload = () => {
+    let data = {};
+    try { data = JSON.parse(x.responseText); } catch {}
+    if (x.status !== 202) return fail(data.error || 'Upload failed. Open this page through server.py.');
+    job = data.id; poll();
+  };
+  x.send(form);
+};
+
+async function poll() {
+  try {
+    const r = await fetch('/api/jobs/' + job);
+    if (!r.ok) return fail('The server lost this job. Try again.');
+    const d = await r.json();
+    if (d.status === 'error') return fail(d.error);
+    $('bar').value = d.progress; say(d.stage);
+    if (d.status !== 'done') return setTimeout(poll, 1000);
+    await show(d);
+  } catch { fail('Connection problem or the result could not be played.'); }
+}
+
+async function show(d) {
+  const base = `/api/jobs/${job}/`, ctx = new AudioContext();
+  for (const k of ['before', 'after']) {
+    const buf = await ctx.decodeAudioData(await (await fetch(base + k + '.wav')).arrayBuffer());
+    const data = buf.getChannelData(0), size = Math.floor(data.length / 400);
+    peaks[k] = Array.from({ length: 400 }, (_, i) => data.subarray(i * size, (i + 1) * size).reduce((m, v) => Math.max(m, Math.abs(v)), 0));
+    let sum = 0; for (const v of data) sum += v * v;
+    rms[k] = Math.sqrt(sum / data.length);
+  }
+  ctx.close();
+  $('wav').href = base + 'after.wav'; $('mp3').href = base + 'after.mp3';
+  const lines = Object.entries(d.analysis).map(([n, a]) => `${n}: peak ${a.peak_db} dBFS, level ${a.rms_db} dBFS. ${a.warnings.join(' ')}`);
+  $('report').textContent = lines.join(' | ') + ` | Master: peak ${d.result.peak_db} dBFS, level ${d.result.rms_db} dBFS.`;
+  const s = d.structure;
+  const t = s.tempo;
+  $('bpm').textContent = !t.segments.length ? 'Tempo: no estimate' :
+    `Tempo evidence score ${t.score}/100 (${t.confidence}; a heuristic, not a probability). ` +
+    (t.confidence === 'low' ? 'Uncertain. ' : t.segments.map((g, i) => `${g.bpm} BPM from ${clock(g.start)}` + (s.swing[i] > 0.5 ? ', swing' : '')).join('; ') + '. ') +
+    'Candidates: ' + t.candidates.map(c => `${c.bpm} (support ${Math.round(c.support * 100)}%)`).join(', ');
+  const button = (text, at) => {
+    const b = document.createElement('button');
+    b.textContent = `${clock(at)} ${text}`;
+    b.onclick = () => { player.currentTime = at; player.play(); };
+    return b;
+  };
+  const names = { main: 'Full beat', break: 'Break', silence: 'Silence' };
+  $('parts').replaceChildren('Energy: ', ...s.sections.map(p => button(names[p.type], p.start)),
+    document.createElement('br'), 'Structure (estimate, same letter sounds alike): ', ...s.form.map(p => button(`${p.group}, ${p.role}`, p.start)));
+  $('notes').textContent = [...s.events.map(e => e + '.'), ...s.notes, ...s.decisions].join(' ');
+  $('out').hidden = false; $('go').disabled = false; $('bar').hidden = true; say('Your mix is ready.');
+  player.removeAttribute('src'); select('after');
+}
+
+const clock = t => `${Math.floor(t / 60)}:${String(Math.floor(t % 60)).padStart(2, '0')}`;
+
+function volume() {
+  player.volume = $('match').checked ? Math.min(1, Math.min(rms.before, rms.after) / rms[current]) : 1;
+}
+function select(k) {
+  const at = player.src ? player.currentTime : 0, playing = player.src && !player.paused;
+  current = k;
+  player.src = `/api/jobs/${job}/${k}.wav`;
+  player.onloadedmetadata = () => { player.currentTime = at; if (playing) player.play(); };
+  $('bBefore').setAttribute('aria-pressed', k === 'before');
+  $('bAfter').setAttribute('aria-pressed', k === 'after');
+  volume(); draw();
+}
+function draw() {
+  if ($('out').hidden || !peaks[current]) return;
+  const w = canvas.width = canvas.clientWidth, h = canvas.height = 100, g = canvas.getContext('2d');
+  const done = player.currentTime / player.duration || 0;
+  peaks[current].forEach((p, i) => {
+    g.fillStyle = i / 400 < done ? (current === 'after' ? '#2f7bff' : '#9b6bff') : '#3a4163';
+    const bar = Math.max(2, p * h);
+    g.fillRect(i / 400 * w, (h - bar) / 2, Math.max(1, w / 400 - 1), bar);
+  });
+}
+(function animate() { if (!player.paused) draw(); requestAnimationFrame(animate); })();
+$('bBefore').onclick = () => select('before');
+$('bAfter').onclick = () => select('after');
+$('match').onchange = volume;
+player.onseeked = draw; onresize = draw;
+canvas.onclick = e => { player.currentTime = e.offsetX / canvas.clientWidth * player.duration; };
+</script>
+</body>
+</html>
